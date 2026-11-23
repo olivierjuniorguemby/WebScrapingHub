@@ -8,7 +8,30 @@ namespace WebScrapingHub.Services
 {
     public sealed class EexScraper
     {
+        // Réessaie une extraction complète lorsque les cotations attendues manquent.
+        // Aucune donnée incomplète n'est renvoyée à Program.cs pour publication.
         public IReadOnlyList<EexPriceRow> FetchPrices(EexOptions config)
+        {
+            const int maxAttempts = 2;
+            for (int attempt = 1; attempt <= maxAttempts; attempt++)
+            {
+                try
+                {
+                    Console.WriteLine($"🔄 Extraction EEX : tentative {attempt}/{maxAttempts}");
+                    var rows = FetchPricesOnce(config);
+                    ValidateFreshness(rows, config);
+                    return rows;
+                }
+                catch (Exception ex) when (attempt < maxAttempts)
+                {
+                    Console.WriteLine($"⚠️ Tentative {attempt} non validée : {ex.Message}");
+                    Thread.Sleep(TimeSpan.FromSeconds(15));
+                }
+            }
+            throw new InvalidOperationException("Extraction EEX impossible après les tentatives autorisées.");
+        }
+
+        private IReadOnlyList<EexPriceRow> FetchPricesOnce(EexOptions config)
         {
             if (string.IsNullOrWhiteSpace(config.Url))
                 throw new InvalidOperationException("Eex:Url est obligatoire.");
@@ -138,7 +161,9 @@ namespace WebScrapingHub.Services
                 }
 
                 int added = results.Count - beforeCount;
-                Console.WriteLine($"📊 {query.Market}/{query.Area}/{query.Product}/{query.Delivery}: {added} cotation(s)");
+                var extractedDates = results.Skip(beforeCount).Select(r => r.Date).ToList();
+                Console.WriteLine($"📊 {query.Market}/{query.Area}/{query.Product}/{query.Delivery}: {added} cotation(s)" +
+                    (extractedDates.Count > 0 ? $" | du {extractedDates.Min():yyyy-MM-dd} au {extractedDates.Max():yyyy-MM-dd}" : ""));
                 if (added == 0)
                     throw new InvalidOperationException($"Aucune cotation exploitable pour {query.Market}/{query.Area}/{query.Product}/{query.Delivery}. Publication annulée.");
 
@@ -157,6 +182,61 @@ namespace WebScrapingHub.Services
                 .ThenBy(x => x.Delivery)
                 .ThenBy(x => x.Date)
                 .ToList();
+        }
+
+        // Politique de fraîcheur : dernier jour ouvré précédent en France,
+        // sans présumer des jours fériés ou de l'heure réelle de publication EEX.
+        // Un délai supplémentaire est paramétrable via Eex:MaxMissingBusinessDays.
+        private static void ValidateFreshness(IReadOnlyList<EexPriceRow> rows, EexOptions config)
+        {
+            var paris = TimeZoneInfo.FindSystemTimeZoneById("Europe/Paris");
+            var nowParis = TimeZoneInfo.ConvertTime(DateTimeOffset.UtcNow, paris);
+            var today = DateOnly.FromDateTime(nowParis.DateTime);
+
+            // Avant midi à Paris, la dernière séance attendue reste celle d'avant-hier ouvré
+            // pour éviter de déclarer en retard des cotations publiées plus tard.
+            var expected = PreviousBusinessDay(today);
+            if (nowParis.Hour < 12)
+                expected = PreviousBusinessDay(expected);
+
+            int tolerance = Math.Max(0, config.MaxMissingBusinessDays);
+            for (int i = 0; i < tolerance; i++)
+                expected = PreviousBusinessDay(expected);
+
+            var missing = new List<string>();
+            foreach (var query in BuildQueries(config))
+            {
+                var dates = rows.Where(r =>
+                        r.Market == query.Market &&
+                        r.Area == query.Area &&
+                        r.Product == query.Product &&
+                        r.Delivery == query.Delivery)
+                    .Select(r => r.Date)
+                    .ToList();
+
+                if (dates.Count == 0 || dates.Max() < expected)
+                {
+                    var latest = dates.Count == 0 ? "aucune" : dates.Max().ToString("yyyy-MM-dd");
+                    missing.Add($"{query.Market}/{query.Area}/{query.Product}/{query.Delivery}: dernière={latest}");
+                }
+            }
+
+            Console.WriteLine($"📅 Contrôle fraîcheur EEX : référence minimale {expected:yyyy-MM-dd} (Paris : {nowParis:yyyy-MM-dd HH:mm})");
+            if (missing.Count > 0)
+            {
+                throw new InvalidOperationException(
+                    "Cotations potentiellement périmées : " + string.Join(" ; ", missing) +
+                    ". Le JSON ne sera pas remplacé. Vérifier la publication EEX ou ajuster Eex:MaxMissingBusinessDays.");
+            }
+
+            Console.WriteLine("✅ Fraîcheur des cotations validée pour toutes les recherches.");
+        }
+
+        private static DateOnly PreviousBusinessDay(DateOnly date)
+        {
+            do { date = date.AddDays(-1); }
+            while (date.DayOfWeek is DayOfWeek.Saturday or DayOfWeek.Sunday);
+            return date;
         }
 
         // ================= HELPERS =================
@@ -339,6 +419,8 @@ namespace WebScrapingHub.Services
     {
         public string Url { get; set; } = "";
         public bool Headless { get; set; } = true;
+        // Nombre de séances ouvrées de tolérance en cas de publication retardée.
+        public int MaxMissingBusinessDays { get; set; } = 0;
         public string? ChromeDriverPath { get; set; }
 
         public EexMarketOptions Power { get; set; } = new();
