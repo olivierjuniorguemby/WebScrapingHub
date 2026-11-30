@@ -36,9 +36,9 @@ namespace WebScrapingHub.Services
             if (string.IsNullOrWhiteSpace(config.Url))
                 throw new InvalidOperationException("Eex:Url est obligatoire.");
 
-            var queries = BuildQueries(config);
+            var groups = BuildGroups(config);
 
-            if (queries.Count == 0)
+            if (groups.Count == 0)
                 throw new InvalidOperationException("Aucune requête EEX à exécuter.");
 
             var chromeOptions = new ChromeOptions();
@@ -64,61 +64,48 @@ namespace WebScrapingHub.Services
 
             var results = new List<EexPriceRow>();
 
-            foreach (var query in queries)
+            foreach (var group in groups)
             {
-                Console.WriteLine($"🔽 {query.Market.ToUpper()} / {query.Area} / {query.Product} / {query.Delivery}");
-
-                EnsurePageReady(driver, wait);
-
-                // =====================
-                // CONFIG SPECIFIQUE GAS
-                // =====================
-                if (query.Market == "gas")
+                ConfigureGroup(driver, wait, group);
+                var deliveries = wait.Until(d =>
                 {
-                    Console.WriteLine("🔥 CONFIG GAS");
-
-                    new SelectElement(wait.Until(
-                        ExpectedConditions.ElementToBeClickable(
-                            By.Id("tableGraph_commoditySelect"))))
-                        .SelectByValue("NATGAS");
-
-                    Thread.Sleep(800);
-
-                    new SelectElement(wait.Until(
-                        ExpectedConditions.ElementToBeClickable(
-                            By.Id("tableGraph_pricingSelect"))))
-                        .SelectByValue("F");
-
-                    Thread.Sleep(800);
-
-                    new SelectElement(wait.Until(
-                        ExpectedConditions.ElementToBeClickable(
-                            By.Id("tableGraph_areaSelect"))))
-                        .SelectByValue("PEG");
-
-                    Thread.Sleep(800);
-
-                    new SelectElement(wait.Until(
-                        ExpectedConditions.ElementToBeClickable(
-                            By.Id("tableGraph_productSelect"))))
-                        .SelectByValue("Physical");
-
-                    Thread.Sleep(800);
-                }
-                else
+                    var values = new SelectElement(d.FindElement(By.Id("tableGraph_deliverySelect")))
+                        .Options.Where(o => o.Enabled)
+                        .Select(o => o.GetAttribute("value") ?? "")
+                        .Where(v => v.Length == 6 && v.All(char.IsDigit) && v.EndsWith("01"))
+                        .Distinct().OrderBy(v => v).ToList();
+                    return values.Count > 0 ? values : null;
+                });
+                Console.WriteLine("📋 Deliveries : " + string.Join(", ", deliveries));
+                int valid = 0;
+                foreach (var delivery in deliveries)
                 {
-                    // POWER NORMAL
-                    SelectIfProvided(wait, "tableGraph_areaSelect", query.Area);
-
-                    if (!string.IsNullOrWhiteSpace(query.Product))
-                        SelectIfProvided(wait, "tableGraph_productSelect", query.Product);
-                }
+                if (valid >= config.NumberOfYears) break;
+                var query = group with { Delivery = delivery };
+                ConfigureGroup(driver, wait, group);
+                Console.WriteLine($"🔽 {query.Market}/{query.Area}/{query.Product}/{delivery}");
 
                 // DELIVERY
                 SelectIfProvided(wait, "tableGraph_deliverySelect", query.Delivery);
 
+                ObserveTicker(driver);
                 ClickElement(driver, wait, By.Id("tableGraph_submitBtn"), "GO / lancer la recherche");
-                Thread.Sleep(5000);
+                var ticker = wait.Until(d =>
+                {
+                    if (!Equals(((IJavaScriptExecutor)d).ExecuteScript("return window.eexPriceUpdated === true;"), true)) return null;
+                    var el = d.FindElement(By.Id("tableGraph_tickerValue"));
+                    return el.Displayed && !string.IsNullOrWhiteSpace(el.Text) ? el.Text.Trim() : null;
+                });
+                ((IJavaScriptExecutor)driver).ExecuteScript("window.eexPriceObserver?.disconnect();");
+                if (new[] { "-", "--", "—", "n/a", "nan", "- eur/mwh" }.Contains(ticker.ToLowerInvariant()))
+                {
+                    Console.WriteLine($"⚠️ Aucun prix pour {delivery}, passage au suivant.");
+                    driver.Navigate().Refresh();
+                    continue;
+                }
+                if (!System.Text.RegularExpressions.Regex.IsMatch(ticker, @"^-?\d+(?:[.,]\d+)?\s*EUR/MWh$", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+                    throw new InvalidOperationException("Format ticker inattendu : " + ticker);
+                Thread.Sleep(1500);
 
                 ActivateTableMode(driver, wait);
                 Thread.Sleep(3000);
@@ -167,9 +154,13 @@ namespace WebScrapingHub.Services
                 if (added == 0)
                     throw new InvalidOperationException($"Aucune cotation exploitable pour {query.Market}/{query.Area}/{query.Product}/{query.Delivery}. Publication annulée.");
 
+                valid++;
                 driver.Navigate().Refresh();
                 Thread.Sleep(5000);
                 AcceptCookies(driver);
+                }
+                if (valid != config.NumberOfYears)
+                    throw new InvalidOperationException($"Seulement {valid}/{config.NumberOfYears} années pour {group.Market}/{group.Area}/{group.Product}.");
             }
 
             driver.Quit();
@@ -204,7 +195,7 @@ namespace WebScrapingHub.Services
                 expected = PreviousBusinessDay(expected);
 
             var missing = new List<string>();
-            foreach (var query in BuildQueries(config))
+            foreach (var query in rows.Select(r => new EexScrapeQuery(r.Market, r.Area, r.Product, r.Delivery)).Distinct())
             {
                 var dates = rows.Where(r =>
                         r.Market == query.Market &&
@@ -254,60 +245,41 @@ namespace WebScrapingHub.Services
             return new ChromeDriver(chromeOptions);
         }
 
-        private static List<EexScrapeQuery> BuildQueries(EexOptions config)
+        private static List<EexScrapeQuery> BuildGroups(EexOptions config)
         {
-            var queries = new List<EexScrapeQuery>();
+            if (config.NumberOfYears < 1) throw new InvalidOperationException("NumberOfYears doit être positif.");
+            var groups = new List<EexScrapeQuery>();
+            if (config.Power.Enabled)
+                foreach (var area in config.Power.Areas)
+                    foreach (var product in config.Power.Products)
+                        groups.Add(new("power", area, product, ""));
+            if (config.Gas.Enabled)
+                foreach (var area in config.Gas.Areas)
+                    foreach (var product in config.Gas.Products.Length == 0 ? new string?[] { null } : config.Gas.Products)
+                        groups.Add(new("gas", area, product, ""));
+            return groups.Distinct().ToList();
+        }
 
-            if (config.Power?.Enabled == true)
-            {
-                foreach (var area in config.Power.Areas ?? Array.Empty<string>())
-                {
-                    foreach (var product in config.Power.Products ?? Array.Empty<string>())
-                    {
-                        foreach (var delivery in config.Power.Deliveries ?? Array.Empty<string>())
-                        {
-                            queries.Add(new EexScrapeQuery(
-                                Market: "power",
-                                Area: area,
-                                Product: product,
-                                Delivery: delivery));
-                        }
-                    }
-                }
-            }
+        private static void ConfigureGroup(IWebDriver driver, WebDriverWait wait, EexScrapeQuery group)
+        {
+            EnsurePageReady(driver, wait);
+            SelectIfProvided(wait, "tableGraph_commoditySelect", group.Market == "gas" ? "NATGAS" : "POWER");
+            SelectIfProvided(wait, "tableGraph_pricingSelect", "F");
+            SelectIfProvided(wait, "tableGraph_areaSelect", group.Area);
+            SelectIfProvided(wait, "tableGraph_productSelect", group.Market == "gas" ? group.Product ?? "Physical" : group.Product);
+            SelectIfProvided(wait, "tableGraph_maturitySelect", "Year");
+        }
 
-            if (config.Gas?.Enabled == true)
-            {
-                var gasProducts = config.Gas.Products ?? Array.Empty<string>();
-
-                foreach (var area in config.Gas.Areas ?? Array.Empty<string>())
-                {
-                    foreach (var delivery in config.Gas.Deliveries ?? Array.Empty<string>())
-                    {
-                        if (gasProducts.Length == 0)
-                        {
-                            queries.Add(new EexScrapeQuery(
-                                Market: "gas",
-                                Area: area,
-                                Product: null,
-                                Delivery: delivery));
-                        }
-                        else
-                        {
-                            foreach (var product in gasProducts)
-                            {
-                                queries.Add(new EexScrapeQuery(
-                                    Market: "gas",
-                                    Area: area,
-                                    Product: product,
-                                    Delivery: delivery));
-                            }
-                        }
-                    }
-                }
-            }
-
-            return queries;
+        private static void ObserveTicker(IWebDriver driver)
+        {
+            ((IJavaScriptExecutor)driver).ExecuteScript(@"
+                window.eexPriceObserver?.disconnect();
+                window.eexPriceUpdated = false;
+                const ticker = document.getElementById('tableGraph_tickerValue');
+                if (!ticker) throw new Error('Ticker EEX introuvable');
+                window.eexPriceObserver = new MutationObserver(() => { window.eexPriceUpdated = true; });
+                window.eexPriceObserver.observe(ticker, {childList:true, characterData:true, subtree:true});
+            ");
         }
 
         private static void EnsurePageReady(IWebDriver driver, WebDriverWait wait)
@@ -329,7 +301,10 @@ namespace WebScrapingHub.Services
                 return;
 
             var select = new SelectElement(
-                wait.Until(ExpectedConditions.ElementToBeClickable(By.Id(id))));
+                wait.Until(d => {
+                    var el = d.FindElement(By.Id(id));
+                    return el.Displayed && el.Enabled && new SelectElement(el).Options.Any(o => o.Enabled && o.GetAttribute("value") == value) ? el : null;
+                }));
 
             select.SelectByValue(value);
             Thread.Sleep(800);
@@ -421,6 +396,7 @@ namespace WebScrapingHub.Services
         public bool Headless { get; set; } = true;
         // Nombre de séances ouvrées de tolérance en cas de publication retardée.
         public int MaxMissingBusinessDays { get; set; } = 0;
+        public int NumberOfYears { get; set; } = 4;
         public string? ChromeDriverPath { get; set; }
 
         public EexMarketOptions Power { get; set; } = new();
