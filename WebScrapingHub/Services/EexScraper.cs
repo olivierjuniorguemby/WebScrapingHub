@@ -88,33 +88,16 @@ namespace WebScrapingHub.Services
                 // DELIVERY
                 SelectIfProvided(wait, "tableGraph_deliverySelect", query.Delivery);
 
-                ObserveTicker(driver);
+                // Observer le tableau lui-même, y compris son remplacement AJAX.
+                ObserveTable(driver);
                 ClickElement(driver, wait, By.Id("tableGraph_submitBtn"), "GO / lancer la recherche");
-                var ticker = wait.Until(d =>
-                {
-                    if (!Equals(((IJavaScriptExecutor)d).ExecuteScript("return window.eexPriceUpdated === true;"), true)) return null;
-                    var el = d.FindElement(By.Id("tableGraph_tickerValue"));
-                    return el.Displayed && !string.IsNullOrWhiteSpace(el.Text) ? el.Text.Trim() : null;
-                });
-                ((IJavaScriptExecutor)driver).ExecuteScript("window.eexPriceObserver?.disconnect();");
-                if (new[] { "-", "--", "—", "n/a", "nan", "- eur/mwh" }.Contains(ticker.ToLowerInvariant()))
-                {
-                    Console.WriteLine($"⚠️ Aucun prix pour {delivery}, passage au suivant.");
-                    driver.Navigate().Refresh();
-                    continue;
-                }
-                if (!System.Text.RegularExpressions.Regex.IsMatch(ticker, @"^-?\d+(?:[.,]\d+)?\s*EUR/MWh$", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
-                    throw new InvalidOperationException("Format ticker inattendu : " + ticker);
-                Thread.Sleep(1500);
-
                 ActivateTableMode(driver, wait);
-                Thread.Sleep(3000);
-
-                wait.Until(ExpectedConditions.PresenceOfAllElementsLocatedBy(
-                    By.XPath("//table[@id='tableGraph_dataTable']/tbody/tr")));
-
-                Thread.Sleep(1500);
-
+                wait.Until(d => Equals(((IJavaScriptExecutor)d).ExecuteScript(@"
+                    const t = document.getElementById('tableGraph_dataTable');
+                    return !!(window.eexTableUpdated && t && t.querySelector('tbody tr td') &&
+                        t.getClientRects().length && Date.now() - window.eexTableChangedAt >= 1200);
+                "), true));
+                ((IJavaScriptExecutor)driver).ExecuteScript("window.eexTableObserver?.disconnect();");
                 var tableRows = driver.FindElements(
                     By.XPath("//table[@id='tableGraph_dataTable']/tbody/tr"));
 
@@ -152,7 +135,13 @@ namespace WebScrapingHub.Services
                 Console.WriteLine($"📊 {query.Market}/{query.Area}/{query.Product}/{query.Delivery}: {added} cotation(s)" +
                     (extractedDates.Count > 0 ? $" | du {extractedDates.Min():yyyy-MM-dd} au {extractedDates.Max():yyyy-MM-dd}" : ""));
                 if (added == 0)
-                    throw new InvalidOperationException($"Aucune cotation exploitable pour {query.Market}/{query.Area}/{query.Product}/{query.Delivery}. Publication annulée.");
+                {
+                    Console.WriteLine($"⚠️ Aucune cotation pour {delivery}, essai du contrat annuel suivant.");
+                    driver.Navigate().Refresh();
+                    Thread.Sleep(5000);
+                    AcceptCookies(driver);
+                    continue;
+                }
 
                 valid++;
                 driver.Navigate().Refresh();
@@ -270,15 +259,22 @@ namespace WebScrapingHub.Services
             SelectIfProvided(wait, "tableGraph_maturitySelect", "Year");
         }
 
-        private static void ObserveTicker(IWebDriver driver)
+        private static void ObserveTable(IWebDriver driver)
         {
             ((IJavaScriptExecutor)driver).ExecuteScript(@"
-                window.eexPriceObserver?.disconnect();
-                window.eexPriceUpdated = false;
-                const ticker = document.getElementById('tableGraph_tickerValue');
-                if (!ticker) throw new Error('Ticker EEX introuvable');
-                window.eexPriceObserver = new MutationObserver(() => { window.eexPriceUpdated = true; });
-                window.eexPriceObserver.observe(ticker, {childList:true, characterData:true, subtree:true});
+                window.eexTableObserver?.disconnect();
+                window.eexTableUpdated = false;
+                window.eexTableChangedAt = Date.now();
+                const id = 'tableGraph_dataTable';
+                const inside = n => n && (n.nodeType === 1 ? n : n.parentElement)?.closest('#' + id);
+                const contains = n => n.nodeType === 1 && (n.id === id || n.querySelector('#' + id));
+                window.eexTableObserver = new MutationObserver(records => {
+                    if (records.some(r => inside(r.target) || Array.from(r.addedNodes).some(contains))) {
+                        window.eexTableUpdated = true;
+                        window.eexTableChangedAt = Date.now();
+                    }
+                });
+                window.eexTableObserver.observe(document.body, {childList:true, characterData:true, subtree:true});
             ");
         }
 
