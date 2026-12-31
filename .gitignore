@@ -4,10 +4,11 @@ bin/
 obj/
 **/bin/
 **/obj/
-appsettings.json
+# Configuration sans secret : versionnée. Jeton via GitHub__Token.
 *.user
 *.suo
 *.cache
 *.pdb
 *.dbmdl
 *.opendb
+output/
