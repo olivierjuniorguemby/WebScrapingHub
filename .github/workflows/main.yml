@@ -2,24 +2,57 @@ name: EEX Scraper Scheduled
 
 on:
   schedule:
-    # 08h00, 08h30 et 09h00 heure France (été)
+    # UTC, lundi-vendredi. Plage originale conservée :
+    # 06h00–08h45 en hiver / 07h00–09h45 en été (heure Paris).
     - cron: '*/15 5-7 * * 1-5'
-
+    # Fin d'année : deux essais après la séance pour capter les dernières
+    # cotations avant le changement automatique de l'année de référence.
+    # Le programme ignore les jours non ouvrés.
+    - cron: '17 17,20 26-31 12 *'
   workflow_dispatch:
+    inputs:
+      recover_history:
+        description: "Rattraper les cotations présentes dans les anciennes versions GitHub (sans Selenium)"
+        type: boolean
+        default: false
+      recover_recent:
+        description: "Tester le rattrapage par calendrier EEX (45 derniers jours)"
+        type: boolean
+        default: false
+      dry_run:
+        description: "Test sans écriture sur le dépôt de données (incompatible avec recover_history)"
+        type: boolean
+        default: false
+      reference_year:
+        description: "Année du rapport / extraction (vide = année Paris actuelle)"
+        type: string
+        required: false
+        default: ''
+
+concurrency:
+  group: eex-prices-publish
+  cancel-in-progress: false
 
 jobs:
   build-and-run:
     runs-on: ubuntu-latest
-
+    timeout-minutes: 60
     env:
       GitHub__Token: ${{ secrets.EEX_WEBSCRAPING }}
+      GitHub__Enabled: 'true'
+      REFERENCE_YEAR: ${{ inputs.reference_year }}
+      RECOVER_HISTORY: ${{ inputs.recover_history }}
+      RECOVER_RECENT: ${{ inputs.recover_recent }}
+      DRY_RUN: ${{ inputs.dry_run }}
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - name: Setup .NET
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@v5
         with:
           dotnet-version: '8.0.x'
 
@@ -27,7 +60,29 @@ jobs:
         run: dotnet restore
 
       - name: Build
-        run: dotnet build --configuration Release
+        run: dotnet build --configuration Release --no-restore
 
-      - name: Run scraper
-        run: dotnet run --project WebScrapingHub/WebScrapingHub.csproj --configuration Release
+      - name: Tests annuels et archive
+        run: dotnet run --project WebScrapingHub/WebScrapingHub.csproj --configuration Release --no-build -- --self-test
+
+      - name: Tests Google Apps Script (simulation locale)
+        run: node tests/test-appscript.cjs
+
+      - name: Run scraper or historical recovery
+        shell: bash
+        run: |
+          echo "Heure Paris : $(TZ=Europe/Paris date '+%Y-%m-%d %H:%M:%S %Z')"
+          args=()
+          if [[ "$RECOVER_HISTORY" == "true" ]]; then args+=(--recover-history); fi
+          if [[ "$RECOVER_RECENT" == "true" ]]; then args+=(--recover-recent); fi
+          if [[ "$DRY_RUN" == "true" ]]; then args+=(--local-only); fi
+          if [[ -n "$REFERENCE_YEAR" ]]; then args+=(--reference-year "$REFERENCE_YEAR"); fi
+          dotnet run --project WebScrapingHub/WebScrapingHub.csproj --configuration Release --no-build -- "${args[@]}"
+
+      - name: Rapport des cotations manquantes
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: eex-coverage
+          path: output/eex_coverage.json
+          if-no-files-found: ignore
